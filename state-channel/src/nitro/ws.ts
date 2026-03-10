@@ -1,10 +1,8 @@
-import {
-  createAuthRequestMessage,
-  createAuthVerifyMessage,
-} from "@erc7824/nitrolite";
+import { EIP712AuthTypes } from "@yellow-org/sdk-compat";
 import WebSocket from "ws";
 import { walletClient } from "../constants";
 import { env } from "../constants/env";
+import { broadcastNetworkLog } from "../broadcast";
 
 let brokerWS: WebSocket | null;
 
@@ -13,77 +11,61 @@ export function getBrokerWebSocket(): WebSocket | null {
   return brokerWS;
 }
 
-export const getAuthMessage = async () => {
-  const authRequestMsg = await createAuthRequestMessage({
-    wallet: walletClient.account.address,
-    participant: walletClient.account.address,
-    app_name: env.APP_NAME,
-    expire: (Math.floor(Date.now() / 1000) + 3600).toString(), // 1 hour expiration
-    scope: "console",
-    application: walletClient.account.address,
-    allowances: [],
-  });
+function generateRequestId(): number {
+  return Math.floor(Date.now() + Math.random() * 10000);
+}
 
-  return authRequestMsg;
+export const getAuthMessage = () => {
+  const requestId = generateRequestId();
+  const timestamp = Math.floor(Date.now() / 1000);
+  const walletAddress = walletClient.account.address;
+
+  const params = {
+    address: walletAddress,
+    session_key: walletAddress,
+    application: env.APP_NAME,
+    allowances: [],
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    scope: "console",
+  };
+
+  const request = {
+    req: [requestId, "auth_request", params, timestamp],
+    sig: [],
+  };
+
+  return JSON.stringify(request);
 };
 
-export const eip712MessageSigner = async (data: any) => {
-  try {
-    // Parse the JSON data if it's a string
-    const parsed = typeof data === "string" ? JSON.parse(data) : data;
+const eip712MessageSigner = async (payload: any[]): Promise<string> => {
+  // payload is the req tuple: [requestId, method, params, timestamp]
+  const params = payload[2];
+  const challenge = params?.challenge ?? params?.[0]?.challenge;
 
-    // Extract the challenge from the proper location in the message structure
-    console.log("Received data structure:", JSON.stringify(parsed, null, 2));
-
-    // The challenge is at parsed[2][0].challenge based on the log output
-    const challenge = parsed[2]?.[0]?.challenge;
-
-    if (!challenge) {
-      throw new Error("Challenge message not found in data structure");
-    }
-
-    const walletAddress = walletClient.account.address;
-
-    const message = {
-      challenge: challenge,
-      scope: "console",
-      wallet: walletAddress,
-      application: walletAddress, // Your application address
-      participant: walletAddress, // The address of the signer
-      expire: BigInt(Math.floor(Date.now() / 1000) + 3600), // 1 hour expiration
-      allowances: [],
-    };
-
-    const signature = await walletClient.signTypedData({
-      account: walletClient.account!,
-      domain: {
-        name: env.APP_NAME,
-      },
-      types: {
-        EIP712Domain: [{ name: "name", type: "string" }],
-        Policy: [
-          { name: "challenge", type: "string" },
-          { name: "scope", type: "string" },
-          { name: "wallet", type: "address" },
-          { name: "application", type: "address" },
-          { name: "participant", type: "address" },
-          { name: "expire", type: "uint256" },
-          { name: "allowances", type: "Allowance[]" },
-        ],
-        Allowance: [
-          { name: "asset", type: "string" },
-          { name: "amount", type: "uint256" },
-        ],
-      },
-      primaryType: "Policy",
-      message: message,
-    });
-
-    return signature;
-  } catch (error) {
-    console.error("Error signing message:", error);
-    throw error;
+  if (!challenge) {
+    throw new Error("Challenge not found in payload");
   }
+
+  const walletAddress = walletClient.account.address;
+
+  const message = {
+    challenge,
+    scope: "console",
+    wallet: walletAddress,
+    session_key: walletAddress,
+    expires_at: BigInt(Math.floor(Date.now() / 1000) + 3600),
+    allowances: [],
+  };
+
+  const signature = await walletClient.signTypedData({
+    account: walletClient.account!,
+    domain: { name: env.APP_NAME },
+    types: EIP712AuthTypes,
+    primaryType: "Policy",
+    message,
+  });
+
+  return signature;
 };
 
 export const runNitroWS = () => {
@@ -93,26 +75,48 @@ export const runNitroWS = () => {
   ws.onopen = async () => {
     console.log("WebSocket connection established");
 
-    // we send the ws server an auth request
-    const authMessage = await getAuthMessage();
+    const authMessage = getAuthMessage();
     ws.send(authMessage);
+    broadcastNetworkLog("sent", JSON.parse(authMessage));
   };
 
   ws.onmessage = async (event) => {
     try {
       const message = JSON.parse(event?.data.toString());
       console.log("Received message:", JSON.stringify(message, undefined, 2));
+      broadcastNetworkLog("received", message);
 
       // the server responds with the auth challenge
       if (message.res && message.res[1] === "auth_challenge") {
         console.log("Received auth challenge");
 
-        const authVerifyMsg = await createAuthVerifyMessage(
-          eip712MessageSigner, // Our custom eip712 signer function
-          event.data, // Raw challenge response from ClearNode
-        );
+        // Extract challenge_message from broker response
+        // Broker sends: res[2] = [{challenge_message: "..."}] (array format)
+        const challengeData = message.res[2];
+        const challengeMessage =
+          challengeData?.[0]?.challenge_message ??
+          challengeData?.challenge_message;
 
-        ws.send(authVerifyMsg);
+        if (!challengeMessage) {
+          console.error("Could not extract challenge_message from:", challengeData);
+          return;
+        }
+
+        // Build auth_verify request
+        const requestId = generateRequestId();
+        const timestamp = Math.floor(Date.now() / 1000);
+        const params = { challenge: challengeMessage };
+        const req = [requestId, "auth_verify", params, timestamp] as const;
+
+        const signature = await eip712MessageSigner([...req]);
+
+        const verifyRequest = {
+          req,
+          sig: [signature],
+        };
+
+        ws.send(JSON.stringify(verifyRequest));
+        broadcastNetworkLog("sent", verifyRequest);
         // handy for debugging
       } else if (message.res && message.res[1] === "error") {
         console.error("Received error from server:");
